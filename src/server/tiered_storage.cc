@@ -21,6 +21,7 @@
 #include "base/logging.h"
 #include "core/detail/listpack_wrap.h"
 #include "core/qlist.h"
+#include "server/cmd_mem_accounting.h"
 #include "server/db_slice.h"
 #include "server/engine_shard_set.h"
 #include "server/snapshot.h"
@@ -214,6 +215,8 @@ class TieredStorage::ShardOpManager : public tiering::OpManager {
 
   void NotifyStashed(const OwnedEntryId& id,
                      const io::Result<tiering::DiskSegment>& segment) override {
+    auto mem_accounting = CmdMemAccountScope::Unattributed();
+
     if (!segment) {
       VLOG(1) << "Stash failed " << segment.error().message();
       visit([this](auto id) { ClearStashPending(id); }, id);
@@ -363,6 +366,8 @@ void TieredStorage::ShardOpManager::Defragment(tiering::DiskSegment segment, str
 bool TieredStorage::ShardOpManager::NotifyFetched(const OwnedEntryId& id,
                                                   tiering::DiskSegment segment,
                                                   tiering::Decoder* decoder) {
+  auto mem_accounting = CmdMemAccountScope::Unattributed();
+
   ++stats_.total_fetches;
 
   if (const auto* i = std::get_if<uintptr_t>(&id); i) {

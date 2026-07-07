@@ -12,8 +12,8 @@
 #include "base/logging.h"
 #include "facade/facade_stats.h"
 #include "facade/op_status.h"
-#include "redis/redis_aux.h"
 #include "server/blocking_controller.h"
+#include "server/cmd_mem_accounting.h"
 #include "server/command_registry.h"
 #include "server/db_slice.h"
 #include "server/engine_shard_set.h"
@@ -38,6 +38,59 @@ namespace {
 atomic_uint64_t op_seq{1};
 
 constexpr size_t kTransSize [[maybe_unused]] = sizeof(Transaction);
+
+thread_local CmdMemAccountScope* current_mem_accounting_scope = nullptr;
+thread_local uint64_t mem_accounting_generation = 0;
+
+}  // namespace
+
+CmdMemAccountScope CmdMemAccountScope::Unattributed() {
+  return CmdMemAccountScope{kUnattributedFamily};
+}
+
+CmdMemAccountScope::CmdMemAccountScope(size_t family) : family_(family) {
+  const EngineShard* shard = EngineShard::tlocal();
+  DCHECK(shard);
+  baseline_ = shard->UsedMemoryForCommandAccounting();
+  generation_ = mem_accounting_generation;
+  unattributed_fiber_epoch_ = IsUnattributed() ? fb2::FiberSwitchEpoch() : 0;
+  parent_ = current_mem_accounting_scope;
+  current_mem_accounting_scope = this;
+}
+
+CmdMemAccountScope::~CmdMemAccountScope() {
+  // An unattributed scope wraps memory mutations outside a command family. If it yields, abort the
+  // active accounting chain instead of risking misattribution.
+  if (IsUnattributed() && unattributed_fiber_epoch_ != fb2::FiberSwitchEpoch()) {
+    LOG_EVERY_T(WARNING, 10) << "memory account scope gap yielded on fiber: "
+                             << ThisFiber::GetName();
+    AbortCommandMemoryAccounting();
+    return;
+  }
+
+  // Detect abort, which increments version
+  if (generation_ != mem_accounting_generation)
+    return;
+
+  if (current_mem_accounting_scope != this) {
+    AbortCommandMemoryAccounting();
+    return;
+  }
+
+  EngineShard* const shard = EngineShard::tlocal();
+  DCHECK(shard);
+  const int64_t delta = shard->UsedMemoryForCommandAccounting() - baseline_;
+
+  if (!IsUnattributed())
+    shard->AddCommandFamilyMemDelta(family_, delta);
+
+  if (parent_)
+    parent_->baseline_ += delta;
+
+  current_mem_accounting_scope = parent_;
+}
+
+namespace {
 
 void AnalyzeTxQueue(const EngineShard* shard, const TxQueue* txq) {
   unsigned q_limit = absl::GetFlag(FLAGS_tx_queue_warning_len);
@@ -83,6 +136,15 @@ uint16_t trans_id(const Transaction* ptr) {
 }
 
 }  // namespace
+
+void AbortCommandMemoryAccounting() {
+  if (!current_mem_accounting_scope) {
+    return;
+  }
+
+  ++mem_accounting_generation;
+  current_mem_accounting_scope = nullptr;
+}
 
 bool Transaction::BatonBarrier::IsClaimed() const {
   return claimed_.load(memory_order_relaxed);
@@ -667,7 +729,10 @@ void Transaction::RunCallback(EngineShard* shard) {
 
   RunnableResult result;
   try {
-    result = (*cb_ptr_)(this, shard);
+    {
+      auto m = cid_ ? CmdMemAccountScope{cid_->GetFamily()} : CmdMemAccountScope::Unattributed();
+      result = (*cb_ptr_)(this, shard);
+    }
 
     if (unique_shard_cnt_ == 1) {
       cb_ptr_.reset();  // We can do it because only a single thread runs the callback.
@@ -1467,7 +1532,12 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
     shard->set_running_tx(this);
   }
 
-  auto result = cb(this, shard);
+  RunnableResult result;
+  {
+    DCHECK(cid_);
+    CmdMemAccountScope mem_accounting{cid_->GetFamily()};
+    result = cb(this, shard);
+  }
   db_slice.OnCbFinishBlocking();
 
   LogAutoJournalOnShard(shard, result);

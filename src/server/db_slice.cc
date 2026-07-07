@@ -23,6 +23,7 @@ extern "C" {
 #include "search/doc_index.h"
 #include "server/channel_store.h"
 #include "server/cluster/slot_set.h"
+#include "server/cmd_mem_accounting.h"
 #include "server/conn_context.h"
 #include "server/engine_shard_set.h"
 #include "server/error.h"
@@ -327,9 +328,14 @@ int32_t AsyncDeleter::IdleCb() {
 
   auto* current = head_;
   DVLOG(2) << "IdleCb " << current->cursor;
-  if (current->step(current)) {
-    head_ = current->next;
-    delete current;
+  bool done = false;
+  {
+    auto mem_accounting = CmdMemAccountScope::Unattributed();
+    done = current->step(current);
+    if (done) {
+      head_ = current->next;
+      delete current;
+    }
   }
   return ProactorBase::kOnIdleMaxLevel;
 };
@@ -914,7 +920,11 @@ void DbSlice::FlushSlotsFb(const cluster::SlotSet& slot_ids, uint64_t next_versi
   PrimeTable::Cursor cursor;
 
   do {
-    PrimeTable::Cursor next = pt->TraverseBuckets(cursor, iterate_bucket);
+    PrimeTable::Cursor next;
+    {
+      auto mem_accounting = CmdMemAccountScope::Unattributed();
+      next = pt->TraverseBuckets(cursor, iterate_bucket);
+    }
     cursor = next;
     ThisFiber::Yield();
   } while (cursor && etl.gstate() != GlobalState::SHUTTING_DOWN);
@@ -951,6 +961,7 @@ void DbSlice::FlushSlots(const cluster::SlotRanges& slot_ranges) {
   auto on_change = [this, shared_slots, next_version, table](DbIndex db_index,
                                                              const ChangeReq& req) {
     FiberAtomicGuard fg;
+    auto mem_accounting = CmdMemAccountScope::Unattributed();
 
     auto process_bucket = [&](PrimeTable::bucket_iterator it) {
       std::string tmp;
@@ -1015,9 +1026,12 @@ util::fb2::Fiber DbSlice::FlushDbIndexes(const std::vector<DbIndex>& indexes) {
     VLOG(2) << "Drakarys shard " << shard_id << " cb entered (pre-destructors)"
             << " rss="
             << strings::HumanReadableNumBytes(rss_mem_current.load(std::memory_order_relaxed));
-    flush_db_arr.clear();
-    ServerState::tlocal()->DecommitMemory(ServerState::kDataHeap | ServerState::kBackingHeap |
-                                          ServerState::kGlibcmalloc);
+    {
+      auto mem_accounting = CmdMemAccountScope::Unattributed();
+      flush_db_arr.clear();
+      ServerState::tlocal()->DecommitMemory(ServerState::kDataHeap | ServerState::kBackingHeap |
+                                            ServerState::kGlibcmalloc);
+    }
     VLOG(2) << "Drakarys shard " << shard_id << " finished decommit"
             << " rss="
             << strings::HumanReadableNumBytes(rss_mem_current.load(std::memory_order_relaxed));

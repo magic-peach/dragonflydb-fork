@@ -8,6 +8,7 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 
+#include <limits>
 #include <memory>
 
 #include "base/flags.h"
@@ -15,6 +16,7 @@
 #include "core/page_usage/page_usage_stats.h"
 #include "core/qlist.h"
 #include "io/proc_reader.h"
+#include "server/cmd_mem_accounting.h"
 
 extern "C" {
 #include "redis/zmalloc.h"
@@ -345,6 +347,7 @@ std::optional<CollectedPageStats> EngineShard::DoDefrag(PageUsage* page_usage) {
   // are done using fibers, This fiber is run only when no other fiber in the
   // context of the controlling thread will access this shard!
   // --------------------------------------------------------------------------
+  auto mem_accounting = CmdMemAccountScope::Unattributed();
 
   // TODO: enable tiered storage on non-default db slice
   DbSlice& slice = namespaces->GetDefaultNamespace().GetDbSlice(shard_->shard_id());
@@ -880,6 +883,7 @@ void EngineShard::RetireExpiredAndEvict() {
     // Disable journal flush to prevent preemption. Scoped so that SendMessages below,
     // which may suspend on backpressure, runs outside the atomic section.
     journal::DisableFlushGuard journal_flush_guard(journal_);
+    auto mem_accounting = CmdMemAccountScope::Unattributed();
 
     for (unsigned i = 0; i < db_slice.db_array_size(); ++i) {
       if (!db_slice.IsDbValid(i))
@@ -1095,6 +1099,26 @@ void EngineShard::CacheStats() {
 size_t EngineShard::UsedMemory() const {
   return mi_resource_.used() + zmalloc_used_memory_tl + SmallString::UsedThreadLocal() +
          search_indices()->GetUsedMemory();
+}
+
+int64_t EngineShard::UsedMemoryForCommandAccounting() const {
+  return static_cast<int64_t>(mi_resource_.used()) + zmalloc_used_memory_tl;
+}
+
+void EngineShard::AddCommandFamilyMemDelta(size_t family, int64_t delta) {
+  if (delta == 0)
+    return;
+
+  constexpr size_t kMaxCommandFamilies = std::numeric_limits<uint64_t>::digits;
+  if (family >= kMaxCommandFamilies) {
+    LOG(DFATAL) << "Invalid command family index " << family;
+    return;
+  }
+
+  if (family >= command_family_mem_delta_.size())
+    command_family_mem_delta_.resize(family + 1);
+
+  command_family_mem_delta_[family] += delta;
 }
 
 bool EngineShard::ShouldThrottleForTiering() const {

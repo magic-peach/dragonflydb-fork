@@ -5,15 +5,12 @@
 #pragma once
 
 #include <absl/base/internal/spinlock.h>
-#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/inlined_vector.h>
 #include <absl/functional/function_ref.h>
 
 #include <atomic>
-// #include <boost/smart_ptr/intrusive_ptr.hpp>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #include "core/intent_lock.h"
@@ -681,5 +678,8 @@ template <typename F> auto Transaction::ScheduleSingleHopT(F&& f) -> decltype(f(
 }
 
 OpResult<KeyIndex> DetermineKeys(const CommandId* cid, const facade::ParsedArgs& args);
+
+// Aborts memory accounting for the current scope and all of its parent scopes.
+void AbortCommandMemoryAccounting();
 
 }  // namespace dfly

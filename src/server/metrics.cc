@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "base/flags.h"
+#include "base/logging.h"
 #include "facade/dragonfly_connection.h"
 #include "facade/dragonfly_listener.h"
 #include "facade/reply_builder.h"
@@ -255,6 +256,32 @@ void Metrics::Print(uint64_t uptime, const CommandRegistry* registry, DflyCmd* d
     }
     if (added)
       absl::StrAppend(&resp->body(), type_used_memory_metric);
+  }
+
+  {
+    string command_family_memory_metric;
+    bool added = false;
+    AppendMetricHeader("command_family_memory_delta_bytes",
+                       "Signed cumulative memory delta per command family", MetricType::GAUGE,
+                       &command_family_memory_metric);
+
+    for (size_t family = 0; family < m.command_family_mem_delta.size(); ++family) {
+      const int64_t delta = m.command_family_mem_delta[family];
+      if (delta == 0)
+        continue;
+
+      optional<string_view> family_name = registry->FamilyName(family);
+      DCHECK(family_name.has_value()) << "Missing command family name for index " << family;
+      if (!family_name.has_value())
+        continue;
+
+      AppendMetricValue("command_family_memory_delta_bytes", delta, {"family"}, {*family_name},
+                        &command_family_memory_metric);
+      added = true;
+    }
+
+    if (added)
+      absl::StrAppend(&resp->body(), command_family_memory_metric);
   }
 
   // Stats metrics
@@ -707,17 +734,17 @@ void Metrics::Merge(const Metrics& src) {
   // Expressed via sizeof so it adapts to different STL/Abseil implementations.
   // If this fires, a field was added/removed - update Merge() and InitFromThread().
   static_assert(
-      sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
-                             sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
-                             sizeof(TieredStats) + sizeof(SearchStats) +
-                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
-                             sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
-                             sizeof(absl::flat_hash_map<std::string, uint64_t>) +
-                             sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
-                             sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
-                             sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
-                             176,  // scalar fields (19 fields) + 4-byte alignment padding
+      sizeof(Metrics) ==
+          sizeof(SliceEvents) + sizeof(std::vector<DbStats>) + sizeof(EngineShard::Stats) +
+              sizeof(FacadeStats) + sizeof(TieredStats) + sizeof(SearchStats) +
+              sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
+              sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) + sizeof(std::vector<int64_t>) +
+              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
+              sizeof(std::optional<ReplicaInfo>) + sizeof(LoadingStats) +
+              sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
+              sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
+              176,  // scalar fields (19 fields) + 4-byte alignment padding
       "Metrics size changed - update Merge() and InitFromThread()");
 
   // Per-db stats / events / small_string_bytes are merged element-wise.
@@ -771,23 +798,28 @@ void Metrics::Merge(const Metrics& src) {
     cmd_call_stats[i].first += src.cmd_call_stats[i].first;
     cmd_call_stats[i].second += src.cmd_call_stats[i].second;
   }
+
+  if (src.command_family_mem_delta.size() > command_family_mem_delta.size())
+    command_family_mem_delta.resize(src.command_family_mem_delta.size());
+  for (size_t i = 0; i < src.command_family_mem_delta.size(); ++i)
+    command_family_mem_delta[i] += src.command_family_mem_delta[i];
 }
 
 void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
                              unsigned proactor_index, const MetricsCollectOpts& opts,
                              DflyCmd* dfly_cmd) {
   static_assert(
-      sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
-                             sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
-                             sizeof(TieredStats) + sizeof(SearchStats) +
-                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
-                             sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
-                             sizeof(absl::flat_hash_map<std::string, uint64_t>) +
-                             sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
-                             sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
-                             sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
-                             176,  // scalar fields (19 fields) + 4-byte alignment padding
+      sizeof(Metrics) ==
+          sizeof(SliceEvents) + sizeof(std::vector<DbStats>) + sizeof(EngineShard::Stats) +
+              sizeof(FacadeStats) + sizeof(TieredStats) + sizeof(SearchStats) +
+              sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
+              sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) + sizeof(std::vector<int64_t>) +
+              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
+              sizeof(std::optional<ReplicaInfo>) + sizeof(LoadingStats) +
+              sizeof(absl::flat_hash_map<std::string, hdr_histogram*>) +
+              sizeof(InternedStringStats) + sizeof(acl::UserRegistry::AclStats) +
+              176,  // scalar fields (19 fields) + 4-byte alignment padding
       "Metrics size changed - update Merge() and InitFromThread()");
   EngineShard* shard = EngineShard::tlocal();
   ServerState* ss = ServerState::tlocal();
@@ -813,6 +845,7 @@ void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
     events = slice_stats.events;
     small_string_bytes = slice_stats.small_string_bytes;
     shard_stats = shard->stats();
+    command_family_mem_delta = shard->command_family_mem_delta();
 
     if (shard->tiered_storage()) {
       tiered_stats = shard->tiered_storage()->GetStats();
