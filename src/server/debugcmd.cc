@@ -522,24 +522,34 @@ struct IOStat {
   uint64_t cmd_total = 0, pipelined_cmd_total = 0;
   size_t io_read_bytes = 0;
   uint64_t io_reads_total = 0;
+  uint64_t batch_read_commands_total = 0;
+  uint64_t batch_write_commands_total = 0;
+  uint64_t batch_read_commands_bytes = 0;
+  uint64_t batch_write_commands_bytes = 0;
+  uint64_t rw_throttle_batches_total = 0;
 
-  void From(const facade::FacadeStats& fs);
+  void From(const facade::FacadeStats& fs, const ServerState::Stats& ss);
   void Print(RedisReplyBuilder* rb) const;
 
   IOStat& operator-=(const IOStat& other);
 };
 
-void IOStat::From(const facade::FacadeStats& fs) {
+void IOStat::From(const facade::FacadeStats& fs, const ServerState::Stats& ss) {
   conn_received = fs.conn_stats.conn_received_cnt;
   curr_conn_count = fs.conn_stats.num_conns_main;
   cmd_total = fs.conn_stats.command_cnt_main;
   pipelined_cmd_total = fs.conn_stats.pipelined_cmd_cnt;
   io_read_bytes = fs.conn_stats.io_read_bytes;
   io_reads_total = fs.conn_stats.io_read_cnt;
+  batch_read_commands_total = ss.batch_read_commands_total;
+  batch_write_commands_total = ss.batch_write_commands_total;
+  batch_read_commands_bytes = ss.batch_read_commands_bytes;
+  batch_write_commands_bytes = ss.batch_write_commands_bytes;
+  rw_throttle_batches_total = ss.rw_throttle_batches_total;
 }
 
 void IOStat::Print(RedisReplyBuilder* rb) const {
-  rb->StartCollection(6, CollectionType::MAP);
+  rb->StartCollection(11, CollectionType::MAP);
   rb->SendSimpleString("connections_received");
   rb->SendLong(conn_received);
   rb->SendSimpleString("current_conn_count");
@@ -552,6 +562,16 @@ void IOStat::Print(RedisReplyBuilder* rb) const {
   rb->SendLong(io_read_bytes);
   rb->SendSimpleString("io_reads_total");
   rb->SendLong(io_reads_total);
+  rb->SendSimpleString("batch_read_commands_total");
+  rb->SendLong(batch_read_commands_total);
+  rb->SendSimpleString("batch_write_commands_total");
+  rb->SendLong(batch_write_commands_total);
+  rb->SendSimpleString("batch_read_commands_bytes");
+  rb->SendLong(batch_read_commands_bytes);
+  rb->SendSimpleString("batch_write_commands_bytes");
+  rb->SendLong(batch_write_commands_bytes);
+  rb->SendSimpleString("rw_throttle_batches_total");
+  rb->SendLong(rw_throttle_batches_total);
 }
 
 IOStat& IOStat::operator-=(const IOStat& other) {
@@ -561,6 +581,11 @@ IOStat& IOStat::operator-=(const IOStat& other) {
   pipelined_cmd_total -= other.pipelined_cmd_total;
   io_read_bytes -= other.io_read_bytes;
   io_reads_total -= other.io_reads_total;
+  batch_read_commands_total -= other.batch_read_commands_total;
+  batch_write_commands_total -= other.batch_write_commands_total;
+  batch_read_commands_bytes -= other.batch_read_commands_bytes;
+  batch_write_commands_bytes -= other.batch_write_commands_bytes;
+  rw_throttle_batches_total -= other.rw_throttle_batches_total;
 
   return *this;
 }
@@ -673,10 +698,10 @@ void DebugCmd::Run(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
         "    calling VALUES OFF command.",
         "TX",
         "    Performs transaction analysis per shard.",
-        "TRAFFIC START <path>/<file_prefix> LISTENER <main|memcache|admin>",
+        "TRAFFIC START <path>/<file_prefix> [LISTENER <main|memcache|admin>]",
         "    Start traffic logging for a single listener type to files with the given",
-        "    path/prefix. LISTENER is required; mixing listeners in one recording is",
-        "    intentionally not supported - start separate recordings per listener.",
+        "    path/prefix. LISTENER defaults to main when omitted; mixing listeners in one",
+        "    recording is intentionally not supported - start separate recordings per listener.",
         "TRAFFIC START <path>/<file_prefix> REPLICA",
         "    On a replica, capture commands received from the master via the replication",
         "    stream. Fails with an error on a master/standalone server.",
@@ -1061,8 +1086,9 @@ void DebugCmd::LogTraffic(CmdArgParser parser, CommandContext* cmd_cntx) {
 
   // Syntax:
   //   DEBUG TRAFFIC STOP
-  //   DEBUG TRAFFIC START <path> LISTENER <main|memcache|admin>
+  //   DEBUG TRAFFIC START <path> [LISTENER <main|memcache|admin>]
   //   DEBUG TRAFFIC START <path> REPLICA
+  // LISTENER defaults to main when omitted.
   // A recording captures exactly one source; LISTENER and REPLICA are mutually
   // exclusive. REPLICA captures commands received from a master via the
   // replication stream (only meaningful while this server is a replica).
@@ -1077,7 +1103,9 @@ void DebugCmd::LogTraffic(CmdArgParser parser, CommandContext* cmd_cntx) {
   parser.ExpectTag("START");
   auto path = parser.Next<string_view>();
 
-  Connection::ListenerType listener_type;
+  // The source defaults to the main listener when no LISTENER/REPLICA option is
+  // given, so `DEBUG TRAFFIC START <path>` records the main listener.
+  Connection::ListenerType listener_type = Connection::ListenerType::MAIN_RESP;
   if (parser.Check("REPLICA")) {
     // Replication stream is only incoming on a replica; there is no stream to
     // capture on a master/standalone server. Fail fast so the caller gets a
@@ -1090,7 +1118,7 @@ void DebugCmd::LogTraffic(CmdArgParser parser, CommandContext* cmd_cntx) {
           "REPLICA option requires this server to be a replica (current role is master)");
     }
     listener_type = Connection::ListenerType::REPLICA_RESP;
-  } else {
+  } else if (parser.HasNext()) {
     parser.ExpectTag("LISTENER");
     listener_type = parser.MapNext("main", Connection::ListenerType::MAIN_RESP, "memcache",
                                    Connection::ListenerType::MEMCACHE, "admin",
@@ -1673,14 +1701,16 @@ void DebugCmd::IOStats(facade::CmdArgParser parser, CommandContext* cmd_cntx) {
   bool per_second = parser.HasNext() && absl::EqualsIgnoreCase(parser.Peek(), "PS");
   vector<IOStat> stats(shard_set->pool()->size());
 
-  shard_set->pool()->AwaitBrief(
-      [&](unsigned index, ProactorBase*) { stats[index].From(*facade::tl_facade_stats); });
+  shard_set->pool()->AwaitBrief([&](unsigned index, ProactorBase*) {
+    stats[index].From(*facade::tl_facade_stats, ServerState::tlocal()->stats);
+  });
 
   if (per_second) {
     ThisFiber::SleepFor(1s);
     vector<IOStat> stats2(shard_set->pool()->size());
-    shard_set->pool()->AwaitBrief(
-        [&](unsigned index, ProactorBase*) { stats2[index].From(*facade::tl_facade_stats); });
+    shard_set->pool()->AwaitBrief([&](unsigned index, ProactorBase*) {
+      stats2[index].From(*facade::tl_facade_stats, ServerState::tlocal()->stats);
+    });
 
     for (size_t i = 0; i < stats.size(); ++i) {
       stats2[i] -= stats[i];
@@ -1807,7 +1837,7 @@ void DebugCmd::CountUniqueStrings(const CommandContext* cmd_cntx) const {
 void DebugCmd::DoPopulateBatch(const PopulateOptions& options, const PopulateBatch& batch) {
   auto* exec_cid = sf_.service().mutable_registry()->Find("EXEC");
   boost::intrusive_ptr<Transaction> local_tx = new Transaction{exec_cid};
-  local_tx->StartMultiNonAtomic();
+  local_tx->StartMultiNonAtomic(Transaction::SHARD_LOCAL);
   boost::intrusive_ptr<Transaction> stub_tx =
       new Transaction{local_tx.get(), EngineShard::tlocal()->shard_id(), nullopt};
 

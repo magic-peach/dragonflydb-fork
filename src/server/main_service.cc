@@ -7,6 +7,7 @@
 #include "absl/strings/str_split.h"
 #include "facade/resp_expr.h"
 #include "util/fibers/detail/fiber_interface.h"
+#include "util/fibers/fibers.h"
 #include "util/fibers/proactor_base.h"
 #include "util/fibers/synchronization.h"
 
@@ -88,7 +89,7 @@ ABSL_FLAG(bool, multi_exec_squash, true,
 
 ABSL_FLAG(bool, lua_resp2_legacy_float, false,
           "Return rounded down integers instead of floats for lua scripts with RESP2");
-ABSL_FLAG(uint32_t, multi_eval_squash_buffer, 4096, "Max buffer for squashed commands per script");
+ABSL_FLAG(uint32_t, multi_eval_squash_buffer, 8096, "Max buffer for squashed commands per script");
 
 ABSL_DECLARE_FLAG(bool, primary_port_http_enabled);
 ABSL_FLAG(size_t, listpack_max_field_len, 64,
@@ -135,6 +136,9 @@ ABSL_RETIRED_FLAG(uint32_t, squash_stats_latency_lower_limit, 0,
                   "Deprecated. Squash latency stats are now tracked unconditionally; "
                   "use the pipeline_latency_seconds histogram for percentiles instead.");
 
+ABSL_FLAG(uint32_t, write_connection_throttling_sleep_usec, 0,
+          "Sleep period for write connection in microseconds. 0 disables yielding.");
+
 namespace {
 
 struct ShutdownWatchdog {
@@ -172,6 +176,9 @@ void ShutdownWatchdog::Disarm() {
 }
 
 std::optional<ShutdownWatchdog> shutdown_watchdog = std::nullopt;
+
+thread_local uint32_t tl_write_connection_throttling_sleep_usec =
+    absl::GetFlag(FLAGS_write_connection_throttling_sleep_usec);
 
 }  // namespace
 
@@ -883,8 +890,15 @@ void StoreInMultiBlock(ConnectionContext* dfly_cntx, const CommandId* cid,
   auto& exec_info = dfly_cntx->conn_state.exec_info;
   const size_t old_size = exec_info.GetStoredCmdBytes();
 
-  // Moves arguments from parsed_cmd to body.
+  // SwapArgs inside StoredCmd moves heap storage out of parsed_cmd,
+  // so we must adjust the pipeline queue accounting for the delta.
+  size_t before = parsed_cmd->UsedMemory();
   exec_info.body.emplace_back(cid, parsed_cmd, tail_index);
+  size_t after = parsed_cmd->UsedMemory();
+  if (before != after) {
+    dfly_cntx->conn()->AdjustParsedCmdBytes(ssize_t(after) - ssize_t(before));
+  }
+
   exec_info.stored_cmd_bytes += exec_info.body.back().UsedMemory();
   exec_info.is_write |= cid->IsJournaled();
   ServerState::tlocal()->stats.stored_cmd_bytes += exec_info.GetStoredCmdBytes() - old_size;
@@ -1010,6 +1024,12 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   config_registry.RegisterMutable("pipeline_squash");
   config_registry.RegisterMutable("lua_mem_gc_threshold");
   config_registry.RegisterMutable("background_debug_jobs");
+
+  RegisterMutableFlags(&config_registry,
+                       base::GetFlagNames(FLAGS_write_connection_throttling_sleep_usec), []() {
+                         tl_write_connection_throttling_sleep_usec =
+                             absl::GetFlag(FLAGS_write_connection_throttling_sleep_usec);
+                       });
 
   // Register ServerState flags
   RegisterMutableFlags(&config_registry, ServerState::GetMutableFlagNames(),
@@ -1718,7 +1738,7 @@ uint32_t Service::DispatchSquashedBatch(facade::ParsedCommand* first, unsigned c
 
     if (!dist_trans) {
       dist_trans.reset(new Transaction{exec_cid_});
-      dist_trans->StartMultiNonAtomic();
+      dist_trans->StartMultiNonAtomic(Transaction::DEFAULT);
     } else {
       // Reset to original command id as it's changed during squashing
       dist_trans->MultiSwitchCmd(exec_cid_);
@@ -1737,6 +1757,18 @@ uint32_t Service::DispatchSquashedBatch(facade::ParsedCommand* first, unsigned c
 
     dispatched += cmd_refs.size();
     cmd_refs.clear();
+  };
+
+  bool batch_has_write_command = false;
+  auto update_rw_connection_throttling_metrics = [&](const CommandId* cid, size_t bytes) {
+    if (cid->IsReadOnly()) {
+      ss->stats.batch_read_commands_total++;
+      ss->stats.batch_read_commands_bytes += bytes;
+    } else if (cid->IsJournaled()) {
+      batch_has_write_command = true;
+      ss->stats.batch_write_commands_total++;
+      ss->stats.batch_write_commands_bytes += bytes;
+    }
   };
 
   auto* cmd = first;
@@ -1777,8 +1809,17 @@ uint32_t Service::DispatchSquashedBatch(facade::ParsedCommand* first, unsigned c
       continue;
     }
 
+    if (tl_write_connection_throttling_sleep_usec > 0)
+      update_rw_connection_throttling_metrics(cid, cmd_cntx->UsedMemory());
+
     cmd_refs.push_back(CmdRef{cid, tail_args, ReplyMode::FULL, cmd_cntx});
     cmd = cmd->next;
+  }
+
+  // Simple policy that throttles batches that contain write commands by sleeping before dispatch.
+  if (batch_has_write_command && tl_write_connection_throttling_sleep_usec > 0) {
+    ss->stats.rw_throttle_batches_total++;
+    ThisFiber::SleepFor(chrono::microseconds(tl_write_connection_throttling_sleep_usec));
   }
 
   perform_squash();
@@ -2019,7 +2060,7 @@ void Service::CallFromScript(Interpreter::CallArgs& ca, CommandContext* cmd_cntx
   switch (ca.call_type) {
     case CT::UNLOCK:
       tx->UnlockMulti(true);
-      tx->StartMultiNonAtomic();
+      tx->StartMultiNonAtomic(Transaction::DEFAULT);
       info->lock_tags.clear();
       info->key_backing.clear();
       return;
@@ -2152,7 +2193,7 @@ bool StartMulti(ConnectionContext* cntx, Transaction::MultiMode tx_mode, CmdArgL
       tx->StartMultiLockedAhead(ns, dbid, keys);
       return true;
     case Transaction::NON_ATOMIC:
-      tx->StartMultiNonAtomic();
+      tx->StartMultiNonAtomic(Transaction::DEFAULT);
       return true;
     default:
       LOG(FATAL) << "Invalid mode";
