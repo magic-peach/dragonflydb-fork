@@ -270,12 +270,8 @@ void Metrics::Print(uint64_t uptime, const CommandRegistry* registry, DflyCmd* d
       if (delta == 0)
         continue;
 
-      optional<string_view> family_name = registry->FamilyName(family);
-      DCHECK(family_name.has_value()) << "Missing command family name for index " << family;
-      if (!family_name.has_value())
-        continue;
-
-      AppendMetricValue("command_family_memory_delta_bytes", delta, {"family"}, {*family_name},
+      string_view family_name = registry->FamilyName(family);
+      AppendMetricValue("command_family_memory_delta_bytes", delta, {"family"}, {family_name},
                         &command_family_memory_metric);
       added = true;
     }

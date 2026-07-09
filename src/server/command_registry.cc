@@ -383,9 +383,7 @@ void CommandRegistry::SetFamilyNames(vector<string> names) {
   family_names_ = std::move(names);
 }
 
-optional<string_view> CommandRegistry::FamilyName(size_t family) const {
-  if (family >= family_names_.size())
-    return nullopt;
+string_view CommandRegistry::FamilyName(size_t family) const {
   return family_names_[family];
 }
 

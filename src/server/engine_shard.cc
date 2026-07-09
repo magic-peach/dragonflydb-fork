@@ -1109,12 +1109,6 @@ void EngineShard::AddCommandFamilyMemDelta(size_t family, int64_t delta) {
   if (delta == 0)
     return;
 
-  constexpr size_t kMaxCommandFamilies = std::numeric_limits<uint64_t>::digits;
-  if (family >= kMaxCommandFamilies) {
-    LOG(DFATAL) << "Invalid command family index " << family;
-    return;
-  }
-
   if (family >= command_family_mem_delta_.size())
     command_family_mem_delta_.resize(family + 1);
 

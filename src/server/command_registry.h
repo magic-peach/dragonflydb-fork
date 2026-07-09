@@ -365,7 +365,7 @@ class CommandRegistry {
       const std::vector<CmdCallStats>& merged) const;
 
   void SetFamilyNames(std::vector<std::string> names);
-  std::optional<std::string_view> FamilyName(size_t family) const;
+  std::string_view FamilyName(size_t family) const;
 
   void StartFamily(std::optional<uint32_t> acl_category = std::nullopt);
 
