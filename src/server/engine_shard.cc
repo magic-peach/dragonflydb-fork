@@ -1102,7 +1102,8 @@ size_t EngineShard::UsedMemory() const {
 }
 
 int64_t EngineShard::UsedMemoryForCommandAccounting() const {
-  return static_cast<int64_t>(mi_resource_.used()) + zmalloc_used_memory_tl;
+  return static_cast<int64_t>(mi_resource_.used()) + zmalloc_used_memory_tl +
+         SmallString::UsedThreadLocal();
 }
 
 void EngineShard::AddCommandFamilyMemDelta(size_t family, int64_t delta) {
